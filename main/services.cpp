@@ -26,6 +26,8 @@ SemaphoreHandle_t weatherLock = nullptr;
 WeatherInfo currentWeather;
 SemaphoreHandle_t agyQuotaLock = nullptr;
 AgyQuotaInfo currentAgyQuota;
+SemaphoreHandle_t hubStatsLock = nullptr;
+HubStatsInfo currentHubStats;
 
 // --- Vietnamese Lunar Calendar (Ho Ngoc Duc algorithm, UTC+7) ---
 int jdFromDate(int dd, int mm, int yy) {
@@ -192,16 +194,19 @@ void weatherTask(void *) {
   }
 }
 
-bool fetchHaSensorPct(const char *entityId, int &outPct) {
-  char url[192];
-  snprintf(url, sizeof(url), "%s/api/states/%s", HA_BASE_URL, entityId);
+bool fetchHaSensorFloatFrom(const char *baseUrl, int timeoutMs, const char *entityId, float &outVal) {
+  if (!baseUrl || !baseUrl[0])
+    return false;
+  char url[224];
+  snprintf(url, sizeof(url), "%s/api/states/%s", baseUrl, entityId);
   char authHeader[320];
   snprintf(authHeader, sizeof(authHeader), "Bearer %s", HA_TOKEN);
 
   esp_http_client_config_t cfg = {};
   cfg.url = url;
-  cfg.timeout_ms = 8000;
-  cfg.crt_bundle_attach = esp_crt_bundle_attach;
+  cfg.timeout_ms = timeoutMs;
+  if (strncmp(baseUrl, "https://", 8) == 0)
+    cfg.crt_bundle_attach = esp_crt_bundle_attach;
   cfg.buffer_size = 1024;
   cfg.buffer_size_tx = 1024;
   esp_http_client_handle_t client = esp_http_client_init(&cfg);
@@ -217,10 +222,8 @@ bool fetchHaSensorPct(const char *entityId, int &outPct) {
   bool ok = false;
   esp_err_t openErr = esp_http_client_open(client, 0);
   if (openErr == ESP_OK) {
-    int contentLen = esp_http_client_fetch_headers(client);
+    esp_http_client_fetch_headers(client);
     int status = esp_http_client_get_status_code(client);
-    bool chunked = esp_http_client_is_chunked_response(client);
-    ESP_LOGI(kTag, "HA %s -> HTTP %d (len=%d, chunked=%d)", entityId, status, contentLen, int(chunked));
     if (status == 200) {
       char buf[1024];
       int total = 0;
@@ -240,8 +243,8 @@ bool fetchHaSensorPct(const char *entityId, int &outPct) {
             ++p;
           char *endPtr = nullptr;
           float val = strtof(p, &endPtr);
-          if (endPtr != p) {
-            outPct = std::clamp(int(lroundf(val)), 0, 100);
+          if (endPtr != p && std::isfinite(val)) {
+            outVal = val;
             ok = true;
           } else {
             ESP_LOGW(kTag, "HA %s non-numeric state in: %.160s", entityId, buf);
@@ -264,7 +267,147 @@ bool fetchHaSensorPct(const char *entityId, int &outPct) {
   return ok;
 }
 
+bool fetchHaSensorFloat(const char *entityId, float &outVal, bool &preferLocal) {
+  if (preferLocal && HA_LOCAL_URL[0] != '\0') {
+    if (fetchHaSensorFloatFrom(HA_LOCAL_URL, 2500, entityId, outVal))
+      return true;
+    preferLocal = false;
+  }
+  return fetchHaSensorFloatFrom(HA_BASE_URL, 8000, entityId, outVal);
+}
+
+bool fetchHaSensorPct(const char *entityId, int &outPct, bool &preferLocal) {
+  float val = 0.0f;
+  if (!fetchHaSensorFloat(entityId, val, preferLocal))
+    return false;
+  outPct = std::clamp(int(lroundf(val)), 0, 100);
+  return true;
+}
+
+void pollHubStats(bool &preferLocal) {
+  float cpu = -1.0f, ramPct = -1.0f, ramUsed = -1.0f, tempC = -1.0f;
+  const bool okCpu = fetchHaSensorFloat("sensor.living_room_armbian_tvbox_cpu_usage", cpu, preferLocal);
+  const bool okRamPct = fetchHaSensorFloat("sensor.living_room_armbian_tvbox_ram_usage", ramPct, preferLocal);
+  const bool okRamUsed = fetchHaSensorFloat("sensor.living_room_armbian_tvbox_ram_used", ramUsed, preferLocal);
+  const bool okTemp = fetchHaSensorFloat("sensor.living_room_armbian_tvbox_cpu_temperature", tempC, preferLocal);
+  const bool anyOk = okCpu || okRamPct || okRamUsed || okTemp;
+
+  if (hubStatsLock)
+    xSemaphoreTake(hubStatsLock, portMAX_DELAY);
+  if (anyOk) {
+    if (okCpu)
+      currentHubStats.cpuPct = std::clamp(cpu, 0.0f, 100.0f);
+    if (okRamPct)
+      currentHubStats.ramPct = std::clamp(ramPct, 0.0f, 100.0f);
+    if (okRamUsed)
+      currentHubStats.ramUsedMb = std::max(0.0f, ramUsed);
+    if (okTemp)
+      currentHubStats.tempC = std::clamp(tempC, -20.0f, 120.0f);
+    currentHubStats.valid = true;
+    currentHubStats.error = false;
+    currentHubStats.lastUpdateSec = uint32_t(esp_timer_get_time() / 1000000ULL);
+
+    const uint8_t vCpu = uint8_t(std::clamp(int(lroundf(currentHubStats.cpuPct)), 0, 100));
+    const uint8_t vRam = uint8_t(std::clamp(int(lroundf(currentHubStats.ramPct)), 0, 100));
+    const uint8_t vTemp = uint8_t(std::clamp(int(lroundf(currentHubStats.tempC)), 0, 100));
+    if (currentHubStats.histCount < 60) {
+      const uint8_t idx = currentHubStats.histCount++;
+      currentHubStats.histCpu[idx] = vCpu;
+      currentHubStats.histRam[idx] = vRam;
+      currentHubStats.histTemp[idx] = vTemp;
+    } else {
+      memmove(currentHubStats.histCpu, currentHubStats.histCpu + 1, 59);
+      memmove(currentHubStats.histRam, currentHubStats.histRam + 1, 59);
+      memmove(currentHubStats.histTemp, currentHubStats.histTemp + 1, 59);
+      currentHubStats.histCpu[59] = vCpu;
+      currentHubStats.histRam[59] = vRam;
+      currentHubStats.histTemp[59] = vTemp;
+    }
+    ESP_LOGI(kTag, "Hub stats updated: CPU=%.1f%% RAM=%.1f%% (%.1fMB) TEMP=%.1fC",
+             currentHubStats.cpuPct, currentHubStats.ramPct,
+             currentHubStats.ramUsedMb, currentHubStats.tempC);
+  } else {
+    currentHubStats.error = true;
+  }
+  if (hubStatsLock)
+    xSemaphoreGive(hubStatsLock);
+}
+
+bool pollAgyQuota(bool &preferLocal, bool &outChanged) {
+  outChanged = false;
+  int g5h = -1, gWk = -1, c5h = -1, cWk = -1;
+  const bool okG5h = fetchHaSensorPct("sensor.agy_gemini_5h", g5h, preferLocal);
+  const bool okGWk = fetchHaSensorPct("sensor.agy_gemini_weekly", gWk, preferLocal);
+  const bool okC5h = fetchHaSensorPct("sensor.agy_claude_5h", c5h, preferLocal);
+  const bool okCWk = fetchHaSensorPct("sensor.agy_claude_weekly", cWk, preferLocal);
+  const bool anyOk = okG5h || okGWk || okC5h || okCWk;
+
+  if (agyQuotaLock)
+    xSemaphoreTake(agyQuotaLock, portMAX_DELAY);
+  if (anyOk) {
+    const bool hadPrev = currentAgyQuota.valid;
+    const int prevG5h = currentAgyQuota.gemini5h;
+    const int prevGWk = currentAgyQuota.geminiWeekly;
+    const int prevC5h = currentAgyQuota.claude5h;
+    const int prevCWk = currentAgyQuota.claudeWeekly;
+
+    if (okG5h)
+      currentAgyQuota.gemini5h = g5h;
+    if (okGWk)
+      currentAgyQuota.geminiWeekly = gWk;
+    if (okC5h)
+      currentAgyQuota.claude5h = c5h;
+    if (okCWk)
+      currentAgyQuota.claudeWeekly = cWk;
+    currentAgyQuota.valid = true;
+    currentAgyQuota.error = false;
+    currentAgyQuota.lastUpdateSec = uint32_t(esp_timer_get_time() / 1000000ULL);
+
+    if (hadPrev && (currentAgyQuota.gemini5h != prevG5h || currentAgyQuota.geminiWeekly != prevGWk ||
+                    currentAgyQuota.claude5h != prevC5h || currentAgyQuota.claudeWeekly != prevCWk)) {
+      outChanged = true;
+    }
+
+    const uint8_t vG5h = uint8_t(std::clamp(currentAgyQuota.gemini5h, 0, 100));
+    const uint8_t vGWk = uint8_t(std::clamp(currentAgyQuota.geminiWeekly, 0, 100));
+    const uint8_t vC5h = uint8_t(std::clamp(currentAgyQuota.claude5h, 0, 100));
+    const uint8_t vCWk = uint8_t(std::clamp(currentAgyQuota.claudeWeekly, 0, 100));
+    if (currentAgyQuota.histCount < 60) {
+      const uint8_t idx = currentAgyQuota.histCount++;
+      currentAgyQuota.histGemini5h[idx] = vG5h;
+      currentAgyQuota.histGeminiWeekly[idx] = vGWk;
+      currentAgyQuota.histClaude5h[idx] = vC5h;
+      currentAgyQuota.histClaudeWeekly[idx] = vCWk;
+    } else {
+      memmove(currentAgyQuota.histGemini5h, currentAgyQuota.histGemini5h + 1, 59);
+      memmove(currentAgyQuota.histGeminiWeekly, currentAgyQuota.histGeminiWeekly + 1, 59);
+      memmove(currentAgyQuota.histClaude5h, currentAgyQuota.histClaude5h + 1, 59);
+      memmove(currentAgyQuota.histClaudeWeekly, currentAgyQuota.histClaudeWeekly + 1, 59);
+      currentAgyQuota.histGemini5h[59] = vG5h;
+      currentAgyQuota.histGeminiWeekly[59] = vGWk;
+      currentAgyQuota.histClaude5h[59] = vC5h;
+      currentAgyQuota.histClaudeWeekly[59] = vCWk;
+    }
+    ESP_LOGI(kTag, "HA Quota updated: G5h=%d%% GWk=%d%% C5h=%d%% CWk=%d%% (changed=%d)",
+             currentAgyQuota.gemini5h, currentAgyQuota.geminiWeekly,
+             currentAgyQuota.claude5h, currentAgyQuota.claudeWeekly, int(outChanged));
+  } else {
+    currentAgyQuota.error = true;
+  }
+  if (agyQuotaLock)
+    xSemaphoreGive(agyQuotaLock);
+  return anyOk;
+}
+
 void haQuotaTask(void *) {
+  constexpr uint32_t kQuotaMinSec = 90;       // 1.5 min when active
+  constexpr uint32_t kQuotaDayMaxSec = 600;   // 10 min when idle (08:00-24:00)
+  constexpr uint32_t kQuotaNightMaxSec = 1800; // 30 min when idle (00:00-08:00)
+
+  uint32_t quotaIntervalSec = kQuotaMinSec;
+  uint32_t nextQuotaSec = 0;
+  bool hasQuotaBaseline = false;
+
   for (;;) {
     bool connected = false;
     if (viewLock && xSemaphoreTake(viewLock, pdMS_TO_TICKS(50)) == pdTRUE) {
@@ -276,58 +419,36 @@ void haQuotaTask(void *) {
       continue;
     }
 
-    int g5h = -1, gWk = -1, c5h = -1, cWk = -1;
-    const bool okG5h = fetchHaSensorPct("sensor.agy_gemini_5h", g5h);
-    const bool okGWk = fetchHaSensorPct("sensor.agy_gemini_weekly", gWk);
-    const bool okC5h = fetchHaSensorPct("sensor.agy_claude_5h", c5h);
-    const bool okCWk = fetchHaSensorPct("sensor.agy_claude_weekly", cWk);
-    const bool anyOk = okG5h || okGWk || okC5h || okCWk;
+    bool preferLocal = true;
+    pollHubStats(preferLocal);
 
-    if (agyQuotaLock)
-      xSemaphoreTake(agyQuotaLock, portMAX_DELAY);
-    if (anyOk) {
-      if (okG5h)
-        currentAgyQuota.gemini5h = g5h;
-      if (okGWk)
-        currentAgyQuota.geminiWeekly = gWk;
-      if (okC5h)
-        currentAgyQuota.claude5h = c5h;
-      if (okCWk)
-        currentAgyQuota.claudeWeekly = cWk;
-      currentAgyQuota.valid = true;
-      currentAgyQuota.error = false;
-      currentAgyQuota.lastUpdateSec = uint32_t(esp_timer_get_time() / 1000000ULL);
+    const uint32_t nowSec = uint32_t(esp_timer_get_time() / 1000000ULL);
+    if (nowSec >= nextQuotaSec) {
+      bool changed = false;
+      const bool ok = pollAgyQuota(preferLocal, changed);
 
-      const uint8_t vG5h = uint8_t(std::clamp(currentAgyQuota.gemini5h, 0, 100));
-      const uint8_t vGWk = uint8_t(std::clamp(currentAgyQuota.geminiWeekly, 0, 100));
-      const uint8_t vC5h = uint8_t(std::clamp(currentAgyQuota.claude5h, 0, 100));
-      const uint8_t vCWk = uint8_t(std::clamp(currentAgyQuota.claudeWeekly, 0, 100));
-      if (currentAgyQuota.histCount < 60) {
-        const uint8_t idx = currentAgyQuota.histCount++;
-        currentAgyQuota.histGemini5h[idx] = vG5h;
-        currentAgyQuota.histGeminiWeekly[idx] = vGWk;
-        currentAgyQuota.histClaude5h[idx] = vC5h;
-        currentAgyQuota.histClaudeWeekly[idx] = vCWk;
+      time_t wall = time(nullptr);
+      struct tm tmNow {};
+      localtime_r(&wall, &tmNow);
+      const bool isNight = (tmNow.tm_year + 1900 >= 2024) && (tmNow.tm_hour >= 0 && tmNow.tm_hour < 8);
+      const uint32_t maxSec = isNight ? kQuotaNightMaxSec : kQuotaDayMaxSec;
+
+      if (!ok) {
+        quotaIntervalSec = std::min<uint32_t>(std::max<uint32_t>(quotaIntervalSec * 2, 180), maxSec);
+      } else if (changed) {
+        quotaIntervalSec = kQuotaMinSec;
+        hasQuotaBaseline = true;
+      } else if (!hasQuotaBaseline) {
+        quotaIntervalSec = isNight ? kQuotaNightMaxSec : kQuotaMinSec;
+        hasQuotaBaseline = true;
       } else {
-        memmove(currentAgyQuota.histGemini5h, currentAgyQuota.histGemini5h + 1, 59);
-        memmove(currentAgyQuota.histGeminiWeekly, currentAgyQuota.histGeminiWeekly + 1, 59);
-        memmove(currentAgyQuota.histClaude5h, currentAgyQuota.histClaude5h + 1, 59);
-        memmove(currentAgyQuota.histClaudeWeekly, currentAgyQuota.histClaudeWeekly + 1, 59);
-        currentAgyQuota.histGemini5h[59] = vG5h;
-        currentAgyQuota.histGeminiWeekly[59] = vGWk;
-        currentAgyQuota.histClaude5h[59] = vC5h;
-        currentAgyQuota.histClaudeWeekly[59] = vCWk;
+        quotaIntervalSec = std::min<uint32_t>(quotaIntervalSec * 2, maxSec);
       }
-      ESP_LOGI(kTag, "HA Quota updated: G5h=%d%% GWk=%d%% C5h=%d%% CWk=%d%%",
-               currentAgyQuota.gemini5h, currentAgyQuota.geminiWeekly,
-               currentAgyQuota.claude5h, currentAgyQuota.claudeWeekly);
-    } else {
-      currentAgyQuota.error = true;
+      nextQuotaSec = nowSec + quotaIntervalSec;
+      ESP_LOGI(kTag, "HA Quota next poll in %lus (night=%d)", (unsigned long)quotaIntervalSec, int(isNight));
     }
-    if (agyQuotaLock)
-      xSemaphoreGive(agyQuotaLock);
 
-    vTaskDelay(pdMS_TO_TICKS(30 * 1000));
+    vTaskDelay(pdMS_TO_TICKS(5 * 1000));
   }
 }
 } // namespace
@@ -398,7 +519,9 @@ WeatherInfo servicesGetWeather() {
 void servicesStartHaQuotaTask() {
   if (!agyQuotaLock)
     agyQuotaLock = xSemaphoreCreateMutex();
-  xTaskCreate(haQuotaTask, "ha_quota", 10240, nullptr, 2, nullptr);
+  if (!hubStatsLock)
+    hubStatsLock = xSemaphoreCreateMutex();
+  xTaskCreate(haQuotaTask, "ha_poll", 10240, nullptr, 2, nullptr);
 }
 
 AgyQuotaInfo servicesGetAgyQuota() {
@@ -408,6 +531,16 @@ AgyQuotaInfo servicesGetAgyQuota() {
   copy = currentAgyQuota;
   if (agyQuotaLock)
     xSemaphoreGive(agyQuotaLock);
+  return copy;
+}
+
+HubStatsInfo servicesGetHubStats() {
+  HubStatsInfo copy;
+  if (hubStatsLock)
+    xSemaphoreTake(hubStatsLock, portMAX_DELAY);
+  copy = currentHubStats;
+  if (hubStatsLock)
+    xSemaphoreGive(hubStatsLock);
   return copy;
 }
 

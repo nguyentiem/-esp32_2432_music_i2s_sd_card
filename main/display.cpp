@@ -795,34 +795,9 @@ void drawStandbyClockWeather(const View &v) {
   drawSwipeHint();
 }
 
-uint8_t cpuHist[60] = {};
-uint8_t ramHist[60] = {};
-uint32_t lastHistTick = UINT32_MAX;
-
 void drawStandbyPcStats(const View &v) {
   const uint32_t t = v.uiTick;
-  const int cpu = 22 + int((t * 7 + 13) % 52);
-  const uint32_t freeHeap = esp_get_free_heap_size();
-  const uint32_t totalHeap = 320 * 1024;
-  const int ramUsedPct = std::clamp(int(100 - (freeHeap * 100 / totalHeap)), 10, 95);
-  const int flashPct = 34;
-  const int tempC = 44 + int((t * 3) % 10);
-
-  int rssiDbm = -75;
-  int rssiPct = 0;
-  wifi_ap_record_t apInfo{};
-  if (v.wifiConnected && esp_wifi_sta_get_ap_info(&apInfo) == ESP_OK) {
-    rssiDbm = apInfo.rssi;
-    rssiPct = std::clamp((rssiDbm + 100) * 2, 5, 100);
-  }
-
-  if (t != lastHistTick) {
-    lastHistTick = t;
-    memmove(cpuHist, cpuHist + 1, 59);
-    memmove(ramHist, ramHist + 1, 59);
-    cpuHist[59] = static_cast<uint8_t>(cpu);
-    ramHist[59] = static_cast<uint8_t>(ramUsedPct);
-  }
+  const HubStatsInfo h = servicesGetHubStats();
 
   time_t now = time(nullptr);
   struct tm tmNow {};
@@ -834,62 +809,120 @@ void drawStandbyPcStats(const View &v) {
            timeValid ? tmNow.tm_min : int((t / 60) % 60),
            timeValid ? tmNow.tm_sec : int(t % 60));
 
-  drawText("SYS://MONITOR", 12, 4, 150, C_CYAN);
+  drawText("Server information", 12, 4, 150, C_CYAN);
+  fillCircleAA(142.0f, 14.0f, 3.5f, h.valid ? C_GREEN : (h.error ? C_RED : C_AMBER));
   drawTextRight(clockStr, 308, 4, C_CYAN);
   fillRect(0, 28, 320, 1, C_LINE);
 
-  drawCardAA(8, 36, 96, 104, 8, C_CARD, C_LINE);
-  drawRingArcAA(56.0f, 76.0f, 33.0f, 26.5f, cpu, C_CYAN, C_LINE);
   char buf[32];
-  snprintf(buf, sizeof(buf), "%d%%", cpu);
-  drawTextCentered(buf, 56, 67, 50, C_CYAN);
-  drawTextCentered("CPU 240MHz", 56, 118, 90, C_DIM);
 
+  // Gauge 1: Hub CPU Usage
+  const bool hasCpu = h.cpuPct >= 0.0f;
+  const int cpuInt = hasCpu ? std::clamp(int(lroundf(h.cpuPct)), 0, 100) : 0;
+  const uint16_t colCpu = !hasCpu ? C_DIM : (h.cpuPct >= 85.0f ? C_RED : (h.cpuPct >= 60.0f ? C_AMBER : C_CYAN));
+  drawCardAA(8, 36, 96, 104, 8, C_CARD, C_LINE);
+  drawRingArcAA(56.0f, 76.0f, 33.0f, 26.5f, cpuInt, colCpu, C_LINE);
+  if (!hasCpu)
+    snprintf(buf, sizeof(buf), "--");
+  else if (h.cpuPct < 10.0f)
+    snprintf(buf, sizeof(buf), "%.1f%%", h.cpuPct);
+  else
+    snprintf(buf, sizeof(buf), "%d%%", cpuInt);
+  drawTextCentered(buf, 56, 67, 56, colCpu);
+  drawTextCentered("CPU", 56, 118, 90, C_DIM);
+
+  // Gauge 2: Hub RAM Usage
+  const bool hasRam = h.ramPct >= 0.0f;
+  const int ramInt = hasRam ? std::clamp(int(lroundf(h.ramPct)), 0, 100) : 0;
+  const uint16_t colRam = !hasRam ? C_DIM : (h.ramPct >= 90.0f ? C_RED : (h.ramPct >= 75.0f ? C_AMBER : C_VIOLET));
   drawCardAA(112, 36, 96, 104, 8, C_CARD, C_LINE);
-  drawRingArcAA(160.0f, 76.0f, 33.0f, 26.5f, ramUsedPct, C_VIOLET, C_LINE);
-  snprintf(buf, sizeof(buf), "%d%%", ramUsedPct);
-  drawTextCentered(buf, 160, 67, 50, C_VIOLET);
-  snprintf(buf, sizeof(buf), "FREE %luK", (unsigned long)(freeHeap / 1024));
+  drawRingArcAA(160.0f, 76.0f, 33.0f, 26.5f, ramInt, colRam, C_LINE);
+  if (hasRam)
+    snprintf(buf, sizeof(buf), "%d%%", ramInt);
+  else
+    snprintf(buf, sizeof(buf), "--");
+  drawTextCentered(buf, 160, 67, 56, colRam);
+  if (h.ramUsedMb >= 1024.0f)
+    snprintf(buf, sizeof(buf), "%.2f GB", h.ramUsedMb / 1024.0f);
+  else if (h.ramUsedMb >= 0.0f)
+    snprintf(buf, sizeof(buf), "%d MB", int(lroundf(h.ramUsedMb)));
+  else
+    snprintf(buf, sizeof(buf), "HUB RAM");
   drawTextCentered(buf, 160, 118, 90, C_DIM);
 
-  drawText("FLASH", 216, 36, 50, C_DIM);
-  snprintf(buf, sizeof(buf), "%d%%", flashPct);
-  drawTextRight(buf, 312, 36, C_AMBER);
-  fillRoundRectAA(216, 56, 96, 5, 2, C_LINE);
-  fillRoundRectAA(216, 56, 96 * flashPct / 100, 5, 2, C_AMBER);
-
-  drawText("TEMP", 216, 70, 50, C_DIM);
-  snprintf(buf, sizeof(buf), "%d°C", tempC);
-  drawTextRight(buf, 312, 70, C_ORANGE);
-  fillRoundRectAA(216, 90, 96, 5, 2, C_LINE);
-  fillRoundRectAA(216, 90, 96 * std::clamp(tempC, 0, 100) / 100, 5, 2, C_ORANGE);
-
-  drawText("RSSI", 216, 104, 46, C_DIM);
-  if (v.wifiConnected)
-    snprintf(buf, sizeof(buf), "%ddBm", rssiDbm);
+  // Right column Row 1: Hub CPU Temperature
+  const bool hasTemp = h.tempC >= 0.0f;
+  const uint16_t colTemp = !hasTemp ? C_DIM : (h.tempC >= 75.0f ? C_RED : (h.tempC >= 55.0f ? C_ORANGE : C_AMBER));
+  drawText("TEMP", 216, 36, 46, C_DIM);
+  if (hasTemp)
+    snprintf(buf, sizeof(buf), "%.1f°C", h.tempC);
   else
-    snprintf(buf, sizeof(buf), "OFF");
-  drawTextRight(buf, 312, 104, v.wifiConnected ? C_GREEN : C_DIM);
-  fillRoundRectAA(216, 124, 96, 5, 2, C_LINE);
-  if (rssiPct > 0)
-    fillRoundRectAA(216, 124, 96 * rssiPct / 100, 5, 2, C_GREEN);
+    snprintf(buf, sizeof(buf), "--");
+  drawTextRight(buf, 312, 36, colTemp);
+  fillRoundRectAA(216, 56, 96, 5, 2, C_LINE);
+  if (hasTemp)
+    fillRoundRectAA(216, 56, 96 * std::clamp(int(lroundf(h.tempC)), 0, 100) / 100, 5, 2, colTemp);
 
+  // Right column Row 2: Hub RAM Used
+  drawText("RAM", 216, 70, 46, C_DIM);
+  if (h.ramUsedMb >= 1024.0f)
+    snprintf(buf, sizeof(buf), "%.2fG", h.ramUsedMb / 1024.0f);
+  else if (h.ramUsedMb >= 0.0f)
+    snprintf(buf, sizeof(buf), "%dM", int(lroundf(h.ramUsedMb)));
+  else
+    snprintf(buf, sizeof(buf), "--");
+  drawTextRight(buf, 312, 70, hasRam ? C_VIOLET : C_DIM);
+  fillRoundRectAA(216, 90, 96, 5, 2, C_LINE);
+  if (hasRam && ramInt > 0)
+    fillRoundRectAA(216, 90, 96 * ramInt / 100, 5, 2, C_VIOLET);
+
+  // Right column Row 3: Hub Status
+  drawText("HUB", 216, 104, 40, C_DIM);
+  if (!v.wifiConnected)
+    snprintf(buf, sizeof(buf), "NO WIFI");
+  else if (h.valid)
+    snprintf(buf, sizeof(buf), "ONLINE");
+  else if (h.error)
+    snprintf(buf, sizeof(buf), "ERR");
+  else
+    snprintf(buf, sizeof(buf), "WAIT...");
+  drawTextRight(buf, 312, 104, h.valid ? C_GREEN : (h.error ? C_RED : C_AMBER));
+  fillRoundRectAA(216, 124, 96, 5, 2, C_LINE);
+  if (h.valid)
+    fillRoundRectAA(216, 124, 96, 5, 2, C_GREEN);
+
+  // Bottom Card: 3-series History Graph (CPU / RAM / Temp)
   drawCardAA(8, 148, 304, 84, 8, C_CARD, C_LINE);
   for (int gy : {164, 180, 196})
     fillRect(14, gy, 292, 1, C_LINE);
-  for (int i = 0; i < 59; ++i) {
-    const float x0 = 14.0f + float(i * 292) / 59.0f;
-    const float x1 = 14.0f + float((i + 1) * 292) / 59.0f;
-    const float cy0 = 208.0f - float(cpuHist[i]) * 52.0f / 100.0f;
-    const float cy1 = 208.0f - float(cpuHist[i + 1]) * 52.0f / 100.0f;
-    const float ry0 = 208.0f - float(ramHist[i]) * 52.0f / 100.0f;
-    const float ry1 = 208.0f - float(ramHist[i + 1]) * 52.0f / 100.0f;
-    drawLineAA(x0, ry0, x1, ry1, C_VIOLET, 0.9f);
-    drawLineAA(x0, cy0, x1, cy1, C_CYAN, 0.9f);
+  if (h.histCount >= 2) {
+    const int n = h.histCount;
+    for (int i = 0; i < n - 1; ++i) {
+      const float x0 = 14.0f + float(i * 292) / float(n - 1);
+      const float x1 = 14.0f + float((i + 1) * 292) / float(n - 1);
+      const float cy0 = 208.0f - float(h.histCpu[i]) * 52.0f / 100.0f;
+      const float cy1 = 208.0f - float(h.histCpu[i + 1]) * 52.0f / 100.0f;
+      const float ry0 = 208.0f - float(h.histRam[i]) * 52.0f / 100.0f;
+      const float ry1 = 208.0f - float(h.histRam[i + 1]) * 52.0f / 100.0f;
+      const float ty0 = 208.0f - float(h.histTemp[i]) * 52.0f / 100.0f;
+      const float ty1 = 208.0f - float(h.histTemp[i + 1]) * 52.0f / 100.0f;
+      drawLineAA(x0, ty0, x1, ty1, C_ORANGE, 0.9f);
+      drawLineAA(x0, ry0, x1, ry1, C_VIOLET, 0.9f);
+      drawLineAA(x0, cy0, x1, cy1, C_CYAN, 0.9f);
+    }
+  } else {
+    drawTextCentered(h.valid ? "Collecting history..." : "Connecting Hub 192.168.0.2...", 160, 174, 280, C_DIM);
   }
-  const uint32_t up = uint32_t(esp_timer_get_time() / 1000000ULL);
-  snprintf(buf, sizeof(buf), "60s · up %02lu:%02lu:%02lu",
-           (unsigned long)(up / 3600), (unsigned long)((up / 60) % 60), (unsigned long)(up % 60));
+
+  // Legend row
+  drawText("CPU", 14, 211, 34, C_CYAN);
+  drawText("RAM", 54, 211, 34, C_VIOLET);
+  drawText("TEMP", 94, 211, 44, C_ORANGE);
+  if (h.valid && t >= h.lastUpdateSec) {
+    snprintf(buf, sizeof(buf), "HUB %lus ago", (unsigned long)(t - h.lastUpdateSec));
+  } else {
+    snprintf(buf, sizeof(buf), "192.168.0.2");
+  }
   drawTextRight(buf, 304, 211, C_DIM);
 }
 
@@ -901,6 +934,53 @@ uint16_t quotaSeverityColor(int pct) {
   if (pct >= 20)
     return C_AMBER;
   return C_RED;
+}
+
+uint16_t claudeSeverityColor(int pct) {
+  if (pct < 0)
+    return C_DIM;
+  if (pct >= 50)
+    return C_VIOLET;
+  if (pct >= 20)
+    return C_AMBER;
+  return C_RED;
+}
+
+uint16_t heatStopColor(float t) {
+  t = std::clamp(t, 0.0f, 1.0f);
+  if (t < 0.25f)
+    return blend565(C_RED, C_ORANGE, uint8_t((t / 0.25f) * 255.0f));
+  if (t < 0.50f)
+    return blend565(C_ORANGE, C_AMBER, uint8_t(((t - 0.25f) / 0.25f) * 255.0f));
+  if (t < 0.75f)
+    return blend565(C_AMBER, C_GREEN, uint8_t(((t - 0.50f) / 0.25f) * 255.0f));
+  return blend565(C_GREEN, C_CYAN, uint8_t(((t - 0.75f) / 0.25f) * 255.0f));
+}
+
+void drawThermalBar(int x, int y, int w, int h, int pct) {
+  constexpr int kCells = 20;
+  constexpr int kGap = 3;
+  const int cellW = (w - (kCells - 1) * kGap) / kCells;
+  const int totalW = kCells * cellW + (kCells - 1) * kGap;
+  const int startX = x + (w - totalW) / 2;
+
+  for (int i = 0; i < kCells; ++i) {
+    const int cx = startX + i * (cellW + kGap);
+    const float cellStart = float(i * 100) / float(kCells);
+    const float cellEnd = float((i + 1) * 100) / float(kCells);
+    const uint16_t heatCol = heatStopColor(float(i) / float(kCells - 1));
+
+    uint16_t col = C_LINE;
+    if (pct >= 0) {
+      if (float(pct) >= cellEnd) {
+        col = heatCol;
+      } else if (float(pct) > cellStart) {
+        const float frac = (float(pct) - cellStart) / (cellEnd - cellStart);
+        col = blend565(C_LINE, heatCol, uint8_t(std::clamp(frac, 0.0f, 1.0f) * 255.0f));
+      }
+    }
+    fillRoundRectAA(cx, y, cellW, h, 3, col);
+  }
 }
 
 void drawStandbyAgyQuota(const View &v) {
@@ -917,110 +997,74 @@ void drawStandbyAgyQuota(const View &v) {
            timeValid ? tmNow.tm_min : int((t / 60) % 60),
            timeValid ? tmNow.tm_sec : int(t % 60));
 
-  drawText("AGY://QUOTA", 12, 4, 150, C_CYAN);
-  fillCircleAA(132.0f, 14.0f, 3.5f, q.valid ? C_GREEN : (q.error ? C_RED : C_AMBER));
+  char buf[32];
+  drawText("Antigravity quota", 12, 4, 150, C_CYAN);
+  fillCircleAA(168.0f, 14.0f, 3.5f, q.valid ? C_GREEN : (q.error ? C_RED : C_AMBER));
+  if (!v.wifiConnected)
+    snprintf(buf, sizeof(buf), "OFF");
+  else if (q.valid && t >= q.lastUpdateSec)
+    snprintf(buf, sizeof(buf), "%lus", (unsigned long)(t - q.lastUpdateSec));
+  else if (q.error)
+    snprintf(buf, sizeof(buf), "ERR");
+  else
+    snprintf(buf, sizeof(buf), "...");
+  drawText(buf, 178, 4, 52, q.valid ? C_DIM : (q.error ? C_RED : C_AMBER));
   drawTextRight(clockStr, 308, 4, C_CYAN);
   fillRect(0, 28, 320, 1, C_LINE);
 
-  char buf[32];
+  // Top Card: Gemini Thermal / Heat-map Chart
+  drawCardAA(8, 35, 304, 98, 8, C_CARD, C_LINE);
 
-  // Gauge 1: Gemini 5h
+  // Gemini 5h
   const uint16_t colG5h = quotaSeverityColor(q.gemini5h);
-  drawCardAA(8, 36, 96, 104, 8, C_CARD, C_LINE);
-  drawRingArcAA(56.0f, 76.0f, 33.0f, 26.5f, q.gemini5h >= 0 ? q.gemini5h : 0, colG5h, C_LINE);
+  drawText("GEMINI 5H", 18, 42, 160, C_TEXT);
   if (q.gemini5h >= 0)
     snprintf(buf, sizeof(buf), "%d%%", q.gemini5h);
   else
     snprintf(buf, sizeof(buf), "--");
-  drawTextCentered(buf, 56, 67, 56, colG5h);
-  drawTextCentered("Gemini 5h", 56, 118, 90, C_DIM);
+  drawTextRight(buf, 302, 42, colG5h);
+  drawThermalBar(18, 62, 284, 15, q.gemini5h);
 
-  // Gauge 2: Gemini Weekly
+  // Gemini Weekly
   const uint16_t colGWk = quotaSeverityColor(q.geminiWeekly);
-  drawCardAA(112, 36, 96, 104, 8, C_CARD, C_LINE);
-  drawRingArcAA(160.0f, 76.0f, 33.0f, 26.5f, q.geminiWeekly >= 0 ? q.geminiWeekly : 0, colGWk, C_LINE);
+  drawText("GEMINI WEEKLY", 18, 87, 180, C_TEXT);
   if (q.geminiWeekly >= 0)
     snprintf(buf, sizeof(buf), "%d%%", q.geminiWeekly);
   else
     snprintf(buf, sizeof(buf), "--");
-  drawTextCentered(buf, 160, 67, 56, colGWk);
-  drawTextCentered("Gemini Wk", 160, 118, 90, C_DIM);
+  drawTextRight(buf, 302, 87, colGWk);
+  drawThermalBar(18, 107, 284, 15, q.geminiWeekly);
 
-  // Right column: Claude/GPT 5h, Claude/GPT Weekly, HA Sync
-  const uint16_t colC5h = quotaSeverityColor(q.claude5h);
-  drawText("CLAUDE 5H", 216, 36, 68, C_DIM);
+  // Bottom Card: Claude Progress Bars
+  drawCardAA(8, 141, 304, 94, 8, C_CARD, C_LINE);
+
+  // Claude 5h
+  const uint16_t colC5h = claudeSeverityColor(q.claude5h);
+  drawText("CLAUDE 5H", 18, 148, 160, C_TEXT);
   if (q.claude5h >= 0)
     snprintf(buf, sizeof(buf), "%d%%", q.claude5h);
   else
     snprintf(buf, sizeof(buf), "--");
-  drawTextRight(buf, 312, 36, colC5h);
-  fillRoundRectAA(216, 56, 96, 5, 2, C_LINE);
-  if (q.claude5h > 0)
-    fillRoundRectAA(216, 56, 96 * q.claude5h / 100, 5, 2, colC5h);
+  drawTextRight(buf, 302, 148, colC5h);
+  fillRoundRectAA(18, 169, 284, 12, 6, C_LINE);
+  if (q.claude5h > 0) {
+    const int fillW = std::max(12, 284 * q.claude5h / 100);
+    fillRoundRectAA(18, 169, fillW, 12, 6, colC5h);
+  }
 
-  const uint16_t colCWk = quotaSeverityColor(q.claudeWeekly);
-  drawText("CLAUDE WK", 216, 70, 68, C_DIM);
+  // Claude Weekly
+  const uint16_t colCWk = claudeSeverityColor(q.claudeWeekly);
+  drawText("CLAUDE WEEKLY", 18, 191, 180, C_TEXT);
   if (q.claudeWeekly >= 0)
     snprintf(buf, sizeof(buf), "%d%%", q.claudeWeekly);
   else
     snprintf(buf, sizeof(buf), "--");
-  drawTextRight(buf, 312, 70, colCWk);
-  fillRoundRectAA(216, 90, 96, 5, 2, C_LINE);
-  if (q.claudeWeekly > 0)
-    fillRoundRectAA(216, 90, 96 * q.claudeWeekly / 100, 5, 2, colCWk);
-
-  drawText("HA", 216, 104, 30, C_DIM);
-  if (!v.wifiConnected)
-    snprintf(buf, sizeof(buf), "NO WIFI");
-  else if (q.valid)
-    snprintf(buf, sizeof(buf), "SYNC OK");
-  else if (q.error)
-    snprintf(buf, sizeof(buf), "ERR");
-  else
-    snprintf(buf, sizeof(buf), "WAIT...");
-  drawTextRight(buf, 312, 104, q.valid ? C_GREEN : (q.error ? C_RED : C_AMBER));
-  fillRoundRectAA(216, 124, 96, 5, 2, C_LINE);
-  if (q.valid)
-    fillRoundRectAA(216, 124, 96, 5, 2, C_GREEN);
-
-  // Bottom Card: 4-series History Graph
-  drawCardAA(8, 148, 304, 84, 8, C_CARD, C_LINE);
-  for (int gy : {164, 180, 196})
-    fillRect(14, gy, 292, 1, C_LINE);
-
-  if (q.histCount >= 2) {
-    const int n = q.histCount;
-    for (int i = 0; i < n - 1; ++i) {
-      const float x0 = 14.0f + float(i * 292) / float(n - 1);
-      const float x1 = 14.0f + float((i + 1) * 292) / float(n - 1);
-      const float g5y0 = 208.0f - float(q.histGemini5h[i]) * 52.0f / 100.0f;
-      const float g5y1 = 208.0f - float(q.histGemini5h[i + 1]) * 52.0f / 100.0f;
-      const float gwy0 = 208.0f - float(q.histGeminiWeekly[i]) * 52.0f / 100.0f;
-      const float gwy1 = 208.0f - float(q.histGeminiWeekly[i + 1]) * 52.0f / 100.0f;
-      const float c5y0 = 208.0f - float(q.histClaude5h[i]) * 52.0f / 100.0f;
-      const float c5y1 = 208.0f - float(q.histClaude5h[i + 1]) * 52.0f / 100.0f;
-      const float cwy0 = 208.0f - float(q.histClaudeWeekly[i]) * 52.0f / 100.0f;
-      const float cwy1 = 208.0f - float(q.histClaudeWeekly[i + 1]) * 52.0f / 100.0f;
-      drawLineAA(x0, cwy0, x1, cwy1, C_AMBER, 0.9f);
-      drawLineAA(x0, c5y0, x1, c5y1, C_VIOLET, 0.9f);
-      drawLineAA(x0, gwy0, x1, gwy1, C_GREEN, 0.9f);
-      drawLineAA(x0, g5y0, x1, g5y1, C_CYAN, 0.9f);
-    }
-  } else {
-    drawTextCentered(q.valid ? "Collecting history..." : "Connecting Home Assistant...", 160, 174, 280, C_DIM);
+  drawTextRight(buf, 302, 191, colCWk);
+  fillRoundRectAA(18, 212, 284, 12, 6, C_LINE);
+  if (q.claudeWeekly > 0) {
+    const int fillW = std::max(12, 284 * q.claudeWeekly / 100);
+    fillRoundRectAA(18, 212, fillW, 12, 6, colCWk);
   }
-
-  // Legend row
-  drawText("G5h", 14, 211, 34, C_CYAN);
-  drawText("GWk", 52, 211, 34, C_GREEN);
-  drawText("C5h", 92, 211, 34, C_VIOLET);
-  drawText("CWk", 130, 211, 34, C_AMBER);
-  if (q.valid && t >= q.lastUpdateSec) {
-    snprintf(buf, sizeof(buf), "HA %lus ago", (unsigned long)(t - q.lastUpdateSec));
-  } else {
-    snprintf(buf, sizeof(buf), "HA 30s");
-  }
-  drawTextRight(buf, 304, 211, C_DIM);
 }
 
 void drawMenu(const View &v) {
@@ -1220,12 +1264,12 @@ void drawStandbyModeSettings(const View &v) {
     fillCircleAA(280.0f, 71.0f, 6.0f, C_AMBER);
 
   drawCardAA(16, 104, 288, 46, 10, mode2 ? C_CARD : C_BG, mode2 ? C_CYAN : C_LINE);
-  drawText("2. SYS://MONITOR", 32, 118, 230, C_TEXT);
+  drawText("2. Server information", 32, 118, 230, C_TEXT);
   if (mode2)
     fillCircleAA(280.0f, 127.0f, 6.0f, C_CYAN);
 
   drawCardAA(16, 160, 288, 46, 10, mode3 ? C_CARD : C_BG, mode3 ? C_GREEN : C_LINE);
-  drawText("3. AGY://QUOTA (HA)", 32, 174, 230, C_TEXT);
+  drawText("3. Antigravity quota", 32, 174, 230, C_TEXT);
   if (mode3)
     fillCircleAA(280.0f, 183.0f, 6.0f, C_GREEN);
 

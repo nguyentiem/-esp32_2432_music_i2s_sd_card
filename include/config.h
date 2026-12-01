@@ -13,6 +13,9 @@
 #ifndef STREAM_URL
 #define STREAM_URL CONFIG_MUSIC_STREAM_URL
 #endif
+#ifndef HA_LOCAL_URL
+#define HA_LOCAL_URL "http://192.168.0.2:8123"
+#endif
 #ifndef HA_BASE_URL
 #define HA_BASE_URL "https://tiembanhhoacaihome.men"
 #endif

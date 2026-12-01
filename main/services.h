@@ -47,11 +47,28 @@ struct AgyQuotaInfo {
   uint8_t histCount = 0;
 };
 
-// Start background Home Assistant Antigravity Quota polling task.
+struct HubStatsInfo {
+  float cpuPct = -1.0f;
+  float ramPct = -1.0f;
+  float ramUsedMb = -1.0f;
+  float tempC = -1.0f;
+  bool valid = false;
+  bool error = false;
+  uint32_t lastUpdateSec = 0;
+  uint8_t histCpu[60] = {};
+  uint8_t histRam[60] = {};
+  uint8_t histTemp[60] = {};
+  uint8_t histCount = 0;
+};
+
+// Start background Home Assistant polling task (Hub stats + Antigravity Quota).
 void servicesStartHaQuotaTask();
 
 // Get latest Antigravity Quota snapshot (thread-safe).
 AgyQuotaInfo servicesGetAgyQuota();
+
+// Get latest Hub system stats snapshot (thread-safe).
+HubStatsInfo servicesGetHubStats();
 
 // NVS persistence for user settings.
 void servicesLoadSettings(StandbyMode &mode, Language &lang);
