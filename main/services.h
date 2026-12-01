@@ -2,7 +2,7 @@
 #include <cstdint>
 #include <vector>
 
-enum class StandbyMode : uint8_t { ClockWeather = 0, PcStats = 1 };
+enum class StandbyMode : uint8_t { ClockWeather = 0, PcStats = 1, AgyQuota = 2 };
 enum class Language : uint8_t { Vietnamese = 0, English = 1 };
 
 struct LunarDate {
@@ -31,6 +31,27 @@ void servicesStartWeatherTask();
 
 // Get latest weather snapshot (thread-safe).
 WeatherInfo servicesGetWeather();
+
+struct AgyQuotaInfo {
+  int gemini5h = -1;
+  int geminiWeekly = -1;
+  int claude5h = -1;
+  int claudeWeekly = -1;
+  bool valid = false;
+  bool error = false;
+  uint32_t lastUpdateSec = 0;
+  uint8_t histGemini5h[60] = {};
+  uint8_t histGeminiWeekly[60] = {};
+  uint8_t histClaude5h[60] = {};
+  uint8_t histClaudeWeekly[60] = {};
+  uint8_t histCount = 0;
+};
+
+// Start background Home Assistant Antigravity Quota polling task.
+void servicesStartHaQuotaTask();
+
+// Get latest Antigravity Quota snapshot (thread-safe).
+AgyQuotaInfo servicesGetAgyQuota();
 
 // NVS persistence for user settings.
 void servicesLoadSettings(StandbyMode &mode, Language &lang);

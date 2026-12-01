@@ -1,8 +1,11 @@
 #include "services.h"
+#include "config.h"
 #include "player.h"
+#include "esp_crt_bundle.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_sntp.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
@@ -21,6 +24,8 @@ constexpr char kTag[] = "services";
 constexpr char kNvsNamespace[] = "music_ui";
 SemaphoreHandle_t weatherLock = nullptr;
 WeatherInfo currentWeather;
+SemaphoreHandle_t agyQuotaLock = nullptr;
+AgyQuotaInfo currentAgyQuota;
 
 // --- Vietnamese Lunar Calendar (Ho Ngoc Duc algorithm, UTC+7) ---
 int jdFromDate(int dd, int mm, int yy) {
@@ -186,6 +191,145 @@ void weatherTask(void *) {
     vTaskDelay(pdMS_TO_TICKS(15 * 60 * 1000));
   }
 }
+
+bool fetchHaSensorPct(const char *entityId, int &outPct) {
+  char url[192];
+  snprintf(url, sizeof(url), "%s/api/states/%s", HA_BASE_URL, entityId);
+  char authHeader[320];
+  snprintf(authHeader, sizeof(authHeader), "Bearer %s", HA_TOKEN);
+
+  esp_http_client_config_t cfg = {};
+  cfg.url = url;
+  cfg.timeout_ms = 8000;
+  cfg.crt_bundle_attach = esp_crt_bundle_attach;
+  cfg.buffer_size = 1024;
+  cfg.buffer_size_tx = 1024;
+  esp_http_client_handle_t client = esp_http_client_init(&cfg);
+  if (!client) {
+    ESP_LOGE(kTag, "HA init client failed for %s", url);
+    return false;
+  }
+
+  esp_http_client_set_header(client, "Authorization", authHeader);
+  esp_http_client_set_header(client, "Accept", "application/json");
+  esp_http_client_set_header(client, "Accept-Encoding", "identity");
+
+  bool ok = false;
+  esp_err_t openErr = esp_http_client_open(client, 0);
+  if (openErr == ESP_OK) {
+    int contentLen = esp_http_client_fetch_headers(client);
+    int status = esp_http_client_get_status_code(client);
+    bool chunked = esp_http_client_is_chunked_response(client);
+    ESP_LOGI(kTag, "HA %s -> HTTP %d (len=%d, chunked=%d)", entityId, status, contentLen, int(chunked));
+    if (status == 200) {
+      char buf[1024];
+      int total = 0;
+      int r = 0;
+      while (total < int(sizeof(buf) - 1) &&
+             (r = esp_http_client_read(client, buf + total, sizeof(buf) - 1 - total)) > 0) {
+        total += r;
+      }
+      buf[total] = '\0';
+
+      const char *sPos = strstr(buf, "\"state\"");
+      if (sPos) {
+        const char *colon = strchr(sPos + 7, ':');
+        if (colon) {
+          const char *p = colon + 1;
+          while (*p == ' ' || *p == '\t' || *p == '"')
+            ++p;
+          char *endPtr = nullptr;
+          float val = strtof(p, &endPtr);
+          if (endPtr != p) {
+            outPct = std::clamp(int(lroundf(val)), 0, 100);
+            ok = true;
+          } else {
+            ESP_LOGW(kTag, "HA %s non-numeric state in: %.160s", entityId, buf);
+          }
+        }
+      } else {
+        ESP_LOGW(kTag, "HA %s missing 'state' field (read=%d): %.160s", entityId, total, buf);
+      }
+    } else {
+      char errBuf[256];
+      int r = esp_http_client_read(client, errBuf, sizeof(errBuf) - 1);
+      errBuf[r > 0 ? r : 0] = '\0';
+      ESP_LOGW(kTag, "HA fetch %s failed: HTTP %d body=%.160s", entityId, status, errBuf);
+    }
+    esp_http_client_close(client);
+  } else {
+    ESP_LOGW(kTag, "HA connect failed (%s): %s", esp_err_to_name(openErr), url);
+  }
+  esp_http_client_cleanup(client);
+  return ok;
+}
+
+void haQuotaTask(void *) {
+  for (;;) {
+    bool connected = false;
+    if (viewLock && xSemaphoreTake(viewLock, pdMS_TO_TICKS(50)) == pdTRUE) {
+      connected = view.wifiConnected;
+      xSemaphoreGive(viewLock);
+    }
+    if (!connected) {
+      vTaskDelay(pdMS_TO_TICKS(1000));
+      continue;
+    }
+
+    int g5h = -1, gWk = -1, c5h = -1, cWk = -1;
+    const bool okG5h = fetchHaSensorPct("sensor.agy_gemini_5h", g5h);
+    const bool okGWk = fetchHaSensorPct("sensor.agy_gemini_weekly", gWk);
+    const bool okC5h = fetchHaSensorPct("sensor.agy_claude_5h", c5h);
+    const bool okCWk = fetchHaSensorPct("sensor.agy_claude_weekly", cWk);
+    const bool anyOk = okG5h || okGWk || okC5h || okCWk;
+
+    if (agyQuotaLock)
+      xSemaphoreTake(agyQuotaLock, portMAX_DELAY);
+    if (anyOk) {
+      if (okG5h)
+        currentAgyQuota.gemini5h = g5h;
+      if (okGWk)
+        currentAgyQuota.geminiWeekly = gWk;
+      if (okC5h)
+        currentAgyQuota.claude5h = c5h;
+      if (okCWk)
+        currentAgyQuota.claudeWeekly = cWk;
+      currentAgyQuota.valid = true;
+      currentAgyQuota.error = false;
+      currentAgyQuota.lastUpdateSec = uint32_t(esp_timer_get_time() / 1000000ULL);
+
+      const uint8_t vG5h = uint8_t(std::clamp(currentAgyQuota.gemini5h, 0, 100));
+      const uint8_t vGWk = uint8_t(std::clamp(currentAgyQuota.geminiWeekly, 0, 100));
+      const uint8_t vC5h = uint8_t(std::clamp(currentAgyQuota.claude5h, 0, 100));
+      const uint8_t vCWk = uint8_t(std::clamp(currentAgyQuota.claudeWeekly, 0, 100));
+      if (currentAgyQuota.histCount < 60) {
+        const uint8_t idx = currentAgyQuota.histCount++;
+        currentAgyQuota.histGemini5h[idx] = vG5h;
+        currentAgyQuota.histGeminiWeekly[idx] = vGWk;
+        currentAgyQuota.histClaude5h[idx] = vC5h;
+        currentAgyQuota.histClaudeWeekly[idx] = vCWk;
+      } else {
+        memmove(currentAgyQuota.histGemini5h, currentAgyQuota.histGemini5h + 1, 59);
+        memmove(currentAgyQuota.histGeminiWeekly, currentAgyQuota.histGeminiWeekly + 1, 59);
+        memmove(currentAgyQuota.histClaude5h, currentAgyQuota.histClaude5h + 1, 59);
+        memmove(currentAgyQuota.histClaudeWeekly, currentAgyQuota.histClaudeWeekly + 1, 59);
+        currentAgyQuota.histGemini5h[59] = vG5h;
+        currentAgyQuota.histGeminiWeekly[59] = vGWk;
+        currentAgyQuota.histClaude5h[59] = vC5h;
+        currentAgyQuota.histClaudeWeekly[59] = vCWk;
+      }
+      ESP_LOGI(kTag, "HA Quota updated: G5h=%d%% GWk=%d%% C5h=%d%% CWk=%d%%",
+               currentAgyQuota.gemini5h, currentAgyQuota.geminiWeekly,
+               currentAgyQuota.claude5h, currentAgyQuota.claudeWeekly);
+    } else {
+      currentAgyQuota.error = true;
+    }
+    if (agyQuotaLock)
+      xSemaphoreGive(agyQuotaLock);
+
+    vTaskDelay(pdMS_TO_TICKS(30 * 1000));
+  }
+}
 } // namespace
 
 LunarDate solarToLunar(int dd, int mm, int yy) {
@@ -251,11 +395,27 @@ WeatherInfo servicesGetWeather() {
   return copy;
 }
 
+void servicesStartHaQuotaTask() {
+  if (!agyQuotaLock)
+    agyQuotaLock = xSemaphoreCreateMutex();
+  xTaskCreate(haQuotaTask, "ha_quota", 10240, nullptr, 2, nullptr);
+}
+
+AgyQuotaInfo servicesGetAgyQuota() {
+  AgyQuotaInfo copy;
+  if (agyQuotaLock)
+    xSemaphoreTake(agyQuotaLock, portMAX_DELAY);
+  copy = currentAgyQuota;
+  if (agyQuotaLock)
+    xSemaphoreGive(agyQuotaLock);
+  return copy;
+}
+
 void servicesLoadSettings(StandbyMode &mode, Language &lang) {
   nvs_handle_t h;
   if (nvs_open(kNvsNamespace, NVS_READONLY, &h) == ESP_OK) {
     uint8_t m = 0, l = 0;
-    if (nvs_get_u8(h, "standby", &m) == ESP_OK && m <= 1)
+    if (nvs_get_u8(h, "standby", &m) == ESP_OK && m <= 2)
       mode = static_cast<StandbyMode>(m);
     if (nvs_get_u8(h, "lang", &l) == ESP_OK && l <= 1)
       lang = static_cast<Language>(l);

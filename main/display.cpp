@@ -893,6 +893,136 @@ void drawStandbyPcStats(const View &v) {
   drawTextRight(buf, 304, 211, C_DIM);
 }
 
+uint16_t quotaSeverityColor(int pct) {
+  if (pct < 0)
+    return C_DIM;
+  if (pct >= 50)
+    return C_GREEN;
+  if (pct >= 20)
+    return C_AMBER;
+  return C_RED;
+}
+
+void drawStandbyAgyQuota(const View &v) {
+  const uint32_t t = v.uiTick;
+  const AgyQuotaInfo q = servicesGetAgyQuota();
+
+  time_t now = time(nullptr);
+  struct tm tmNow {};
+  localtime_r(&now, &tmNow);
+  const bool timeValid = tmNow.tm_year + 1900 >= 2024;
+  char clockStr[16];
+  snprintf(clockStr, sizeof(clockStr), "%02d:%02d:%02d",
+           timeValid ? tmNow.tm_hour : int((t / 3600) % 24),
+           timeValid ? tmNow.tm_min : int((t / 60) % 60),
+           timeValid ? tmNow.tm_sec : int(t % 60));
+
+  drawText("AGY://QUOTA", 12, 4, 150, C_CYAN);
+  fillCircleAA(132.0f, 14.0f, 3.5f, q.valid ? C_GREEN : (q.error ? C_RED : C_AMBER));
+  drawTextRight(clockStr, 308, 4, C_CYAN);
+  fillRect(0, 28, 320, 1, C_LINE);
+
+  char buf[32];
+
+  // Gauge 1: Gemini 5h
+  const uint16_t colG5h = quotaSeverityColor(q.gemini5h);
+  drawCardAA(8, 36, 96, 104, 8, C_CARD, C_LINE);
+  drawRingArcAA(56.0f, 76.0f, 33.0f, 26.5f, q.gemini5h >= 0 ? q.gemini5h : 0, colG5h, C_LINE);
+  if (q.gemini5h >= 0)
+    snprintf(buf, sizeof(buf), "%d%%", q.gemini5h);
+  else
+    snprintf(buf, sizeof(buf), "--");
+  drawTextCentered(buf, 56, 67, 56, colG5h);
+  drawTextCentered("Gemini 5h", 56, 118, 90, C_DIM);
+
+  // Gauge 2: Gemini Weekly
+  const uint16_t colGWk = quotaSeverityColor(q.geminiWeekly);
+  drawCardAA(112, 36, 96, 104, 8, C_CARD, C_LINE);
+  drawRingArcAA(160.0f, 76.0f, 33.0f, 26.5f, q.geminiWeekly >= 0 ? q.geminiWeekly : 0, colGWk, C_LINE);
+  if (q.geminiWeekly >= 0)
+    snprintf(buf, sizeof(buf), "%d%%", q.geminiWeekly);
+  else
+    snprintf(buf, sizeof(buf), "--");
+  drawTextCentered(buf, 160, 67, 56, colGWk);
+  drawTextCentered("Gemini Wk", 160, 118, 90, C_DIM);
+
+  // Right column: Claude/GPT 5h, Claude/GPT Weekly, HA Sync
+  const uint16_t colC5h = quotaSeverityColor(q.claude5h);
+  drawText("CLAUDE 5H", 216, 36, 68, C_DIM);
+  if (q.claude5h >= 0)
+    snprintf(buf, sizeof(buf), "%d%%", q.claude5h);
+  else
+    snprintf(buf, sizeof(buf), "--");
+  drawTextRight(buf, 312, 36, colC5h);
+  fillRoundRectAA(216, 56, 96, 5, 2, C_LINE);
+  if (q.claude5h > 0)
+    fillRoundRectAA(216, 56, 96 * q.claude5h / 100, 5, 2, colC5h);
+
+  const uint16_t colCWk = quotaSeverityColor(q.claudeWeekly);
+  drawText("CLAUDE WK", 216, 70, 68, C_DIM);
+  if (q.claudeWeekly >= 0)
+    snprintf(buf, sizeof(buf), "%d%%", q.claudeWeekly);
+  else
+    snprintf(buf, sizeof(buf), "--");
+  drawTextRight(buf, 312, 70, colCWk);
+  fillRoundRectAA(216, 90, 96, 5, 2, C_LINE);
+  if (q.claudeWeekly > 0)
+    fillRoundRectAA(216, 90, 96 * q.claudeWeekly / 100, 5, 2, colCWk);
+
+  drawText("HA", 216, 104, 30, C_DIM);
+  if (!v.wifiConnected)
+    snprintf(buf, sizeof(buf), "NO WIFI");
+  else if (q.valid)
+    snprintf(buf, sizeof(buf), "SYNC OK");
+  else if (q.error)
+    snprintf(buf, sizeof(buf), "ERR");
+  else
+    snprintf(buf, sizeof(buf), "WAIT...");
+  drawTextRight(buf, 312, 104, q.valid ? C_GREEN : (q.error ? C_RED : C_AMBER));
+  fillRoundRectAA(216, 124, 96, 5, 2, C_LINE);
+  if (q.valid)
+    fillRoundRectAA(216, 124, 96, 5, 2, C_GREEN);
+
+  // Bottom Card: 4-series History Graph
+  drawCardAA(8, 148, 304, 84, 8, C_CARD, C_LINE);
+  for (int gy : {164, 180, 196})
+    fillRect(14, gy, 292, 1, C_LINE);
+
+  if (q.histCount >= 2) {
+    const int n = q.histCount;
+    for (int i = 0; i < n - 1; ++i) {
+      const float x0 = 14.0f + float(i * 292) / float(n - 1);
+      const float x1 = 14.0f + float((i + 1) * 292) / float(n - 1);
+      const float g5y0 = 208.0f - float(q.histGemini5h[i]) * 52.0f / 100.0f;
+      const float g5y1 = 208.0f - float(q.histGemini5h[i + 1]) * 52.0f / 100.0f;
+      const float gwy0 = 208.0f - float(q.histGeminiWeekly[i]) * 52.0f / 100.0f;
+      const float gwy1 = 208.0f - float(q.histGeminiWeekly[i + 1]) * 52.0f / 100.0f;
+      const float c5y0 = 208.0f - float(q.histClaude5h[i]) * 52.0f / 100.0f;
+      const float c5y1 = 208.0f - float(q.histClaude5h[i + 1]) * 52.0f / 100.0f;
+      const float cwy0 = 208.0f - float(q.histClaudeWeekly[i]) * 52.0f / 100.0f;
+      const float cwy1 = 208.0f - float(q.histClaudeWeekly[i + 1]) * 52.0f / 100.0f;
+      drawLineAA(x0, cwy0, x1, cwy1, C_AMBER, 0.9f);
+      drawLineAA(x0, c5y0, x1, c5y1, C_VIOLET, 0.9f);
+      drawLineAA(x0, gwy0, x1, gwy1, C_GREEN, 0.9f);
+      drawLineAA(x0, g5y0, x1, g5y1, C_CYAN, 0.9f);
+    }
+  } else {
+    drawTextCentered(q.valid ? "Collecting history..." : "Connecting Home Assistant...", 160, 174, 280, C_DIM);
+  }
+
+  // Legend row
+  drawText("G5h", 14, 211, 34, C_CYAN);
+  drawText("GWk", 52, 211, 34, C_GREEN);
+  drawText("C5h", 92, 211, 34, C_VIOLET);
+  drawText("CWk", 130, 211, 34, C_AMBER);
+  if (q.valid && t >= q.lastUpdateSec) {
+    snprintf(buf, sizeof(buf), "HA %lus ago", (unsigned long)(t - q.lastUpdateSec));
+  } else {
+    snprintf(buf, sizeof(buf), "HA 30s");
+  }
+  drawTextRight(buf, 304, 211, C_DIM);
+}
+
 void drawMenu(const View &v) {
   const bool vi = v.language == Language::Vietnamese;
   time_t now = time(nullptr);
@@ -960,8 +1090,10 @@ void drawSettings(const View &v) {
 
   drawMonitorIconAA(22.0f, 144.0f, C_AMBER);
   drawText(vi ? "Màn hình chờ" : "Standby Mode", 42, 135, 140, C_TEXT);
-  drawTextRight(v.standbyMode == StandbyMode::ClockWeather ? (vi ? "Đồng hồ" : "Clock") : "Dashboard",
-                288, 135, C_DIM);
+  const char *modeLabel = (v.standbyMode == StandbyMode::ClockWeather)
+                              ? (vi ? "Đồng hồ" : "Clock")
+                              : (v.standbyMode == StandbyMode::PcStats ? "Dashboard" : "AGY Quota");
+  drawTextRight(modeLabel, 288, 135, C_DIM);
   drawRightChevronAA(298.0f, 140.0f, C_DIM);
   fillRect(0, 166, 320, 1, C_LINE);
 
@@ -1078,17 +1210,24 @@ void drawLanguageSettings(const View &v) {
 void drawStandbyModeSettings(const View &v) {
   const bool vi = v.language == Language::Vietnamese;
   const bool mode1 = v.standbyMode == StandbyMode::ClockWeather;
+  const bool mode2 = v.standbyMode == StandbyMode::PcStats;
+  const bool mode3 = v.standbyMode == StandbyMode::AgyQuota;
   drawHeader(vi ? "Màn hình chờ" : "Standby Mode", nullptr);
 
-  drawCardAA(16, 56, 288, 52, 10, mode1 ? C_CARD : C_BG, mode1 ? C_AMBER : C_LINE);
-  drawText(vi ? "1. Đồng hồ & Thời tiết" : "1. Clock & Weather", 32, 72, 230, C_TEXT);
+  drawCardAA(16, 48, 288, 46, 10, mode1 ? C_CARD : C_BG, mode1 ? C_AMBER : C_LINE);
+  drawText(vi ? "1. Đồng hồ & Thời tiết" : "1. Clock & Weather", 32, 62, 230, C_TEXT);
   if (mode1)
-    fillCircleAA(280.0f, 82.0f, 6.0f, C_AMBER);
+    fillCircleAA(280.0f, 71.0f, 6.0f, C_AMBER);
 
-  drawCardAA(16, 120, 288, 52, 10, !mode1 ? C_CARD : C_BG, !mode1 ? C_CYAN : C_LINE);
-  drawText("2. SYS://MONITOR", 32, 136, 230, C_TEXT);
-  if (!mode1)
-    fillCircleAA(280.0f, 146.0f, 6.0f, C_CYAN);
+  drawCardAA(16, 104, 288, 46, 10, mode2 ? C_CARD : C_BG, mode2 ? C_CYAN : C_LINE);
+  drawText("2. SYS://MONITOR", 32, 118, 230, C_TEXT);
+  if (mode2)
+    fillCircleAA(280.0f, 127.0f, 6.0f, C_CYAN);
+
+  drawCardAA(16, 160, 288, 46, 10, mode3 ? C_CARD : C_BG, mode3 ? C_GREEN : C_LINE);
+  drawText("3. AGY://QUOTA (HA)", 32, 174, 230, C_TEXT);
+  if (mode3)
+    fillCircleAA(280.0f, 183.0f, 6.0f, C_GREEN);
 
   drawSwipeHint();
 }
@@ -1754,8 +1893,10 @@ void displayDraw(const View &v) {
     case Screen::Standby:
       if (v.standbyMode == StandbyMode::ClockWeather)
         drawStandbyClockWeather(v);
-      else
+      else if (v.standbyMode == StandbyMode::PcStats)
         drawStandbyPcStats(v);
+      else
+        drawStandbyAgyQuota(v);
       break;
     case Screen::Menu:
       drawMenu(v);
@@ -2021,15 +2162,21 @@ void handleTap(int x, int y) {
   if (cur == Screen::StandbyModeSettings) {
     if (x <= 120 && y <= 34) {
       setScreen(Screen::Settings);
-    } else if (y >= 56 && y <= 108) {
+    } else if (y >= 48 && y <= 94) {
       if (viewLock && xSemaphoreTake(viewLock, pdMS_TO_TICKS(50)) == pdTRUE) {
         view.standbyMode = StandbyMode::ClockWeather;
         servicesSaveSettings(view.standbyMode, view.language);
         xSemaphoreGive(viewLock);
       }
-    } else if (y >= 120 && y <= 172) {
+    } else if (y >= 104 && y <= 150) {
       if (viewLock && xSemaphoreTake(viewLock, pdMS_TO_TICKS(50)) == pdTRUE) {
         view.standbyMode = StandbyMode::PcStats;
+        servicesSaveSettings(view.standbyMode, view.language);
+        xSemaphoreGive(viewLock);
+      }
+    } else if (y >= 160 && y <= 206) {
+      if (viewLock && xSemaphoreTake(viewLock, pdMS_TO_TICKS(50)) == pdTRUE) {
+        view.standbyMode = StandbyMode::AgyQuota;
         servicesSaveSettings(view.standbyMode, view.language);
         xSemaphoreGive(viewLock);
       }
@@ -2076,9 +2223,9 @@ void pollTouch() {
     if (viewLock && xSemaphoreTake(viewLock, pdMS_TO_TICKS(50)) == pdTRUE) {
       if (view.screen == Screen::Standby) {
         if (std::abs(dx) > std::abs(dy)) {
-          view.standbyMode = (view.standbyMode == StandbyMode::ClockWeather)
-                                 ? StandbyMode::PcStats
-                                 : StandbyMode::ClockWeather;
+          const uint8_t curMode = static_cast<uint8_t>(view.standbyMode);
+          const uint8_t nextMode = (dx < 0) ? ((curMode + 1) % 3) : ((curMode + 2) % 3);
+          view.standbyMode = static_cast<StandbyMode>(nextMode);
           servicesSaveSettings(view.standbyMode, view.language);
         } else {
           view.screen = Screen::Menu;

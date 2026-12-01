@@ -261,6 +261,7 @@ extern "C" void app_main() {
     tracks.emplace_back(STREAM_URL);
   startWiFi();
   servicesStartWeatherTask();
+  servicesStartHaQuotaTask();
   ESP_ERROR_CHECK(uart_driver_install(UART_NUM_0, 256, 0, 0, nullptr, 0));
   ESP_ERROR_CHECK(uart_set_baudrate(UART_NUM_0, 115200));
   if (xTaskCreatePinnedToCore(playerTask, "player", 24576, nullptr, 4, nullptr, 1) != pdPASS) {
